@@ -290,37 +290,86 @@ test('Formatting edge cases: style-only text is refused, pasted markup arrives p
   await h.expectNoServerErrors(page, 'formatting edge cases');
 });
 
-test('C2: after Ctrl+B / Ctrl+I / Ctrl+U with nothing selected, the toolbar button shows the pending style before typing (AC2.5)', async () => {
+test('C2 (z94x8efn8h) retest: after Ctrl+B / Ctrl+I / Ctrl+U with nothing selected, the toolbar button shows pressed before typing, and off again after the second press (AC2.5)', async () => {
   await h.openBuilder(page, ninthPaper);
   await newShortQuestion(5);
   await page.keyboard.type('Start ');
   const seen: Record<string, unknown> = {};
+  // "Immediately": the fix reports on the keydown's next tick; a second is a generous ceiling for the round trip to .NET.
+  const IMMEDIATE = { timeout: 1000, intervals: [50, 100, 200] };
   for (const [key, f] of [['Control+b', 'bold'], ['Control+i', 'italic'], ['Control+u', 'underline']] as const) {
     await h.caretAt(page, null);
+    expect((await h.pressed(page))[f], `${f}: off before the shortcut`).toBe(false);
     const commandState = async () => page.evaluate((c) => document.queryCommandState(c), f);
+    const t0 = Date.now();
     await page.keyboard.press(key);
-    await page.waitForTimeout(400);
-    seen[`${f}:afterShortcut`] = { buttonPressed: (await h.pressed(page))[f], browserCommandState: await commandState() };
+    await expect.poll(async () => (await h.pressed(page))[f], { message: `${f}: button pressed before typing`, ...IMMEDIATE }).toBe(true);
+    seen[`${f}:afterShortcut`] = { buttonPressed: (await h.pressed(page))[f], browserCommandState: await commandState(), ms: Date.now() - t0 };
+    if (f === 'bold') await h.shot(page, 'c2-retest-after-ctrl-b-before-typing');
+    expect(await commandState(), `${f}: browser has it pending`).toBe(true);
     await page.keyboard.type('k');
     await page.waitForTimeout(300);
     seen[`${f}:afterTyping`] = { buttonPressed: (await h.pressed(page))[f], browserCommandState: await commandState() };
+    expect((await h.pressed(page))[f], `${f}: still pressed after typing`).toBe(true);
+    // Second press, nothing selected: off at once, before typing.
     await page.keyboard.press(key);
+    await expect.poll(async () => (await h.pressed(page))[f], { message: `${f}: button released by the second shortcut`, ...IMMEDIATE }).toBe(false);
+    seen[`${f}:afterSecondShortcut`] = { buttonPressed: (await h.pressed(page))[f], browserCommandState: await commandState() };
     await page.keyboard.type(' ');
   }
-  // Same shortcut on a selected word, for scope.
+  // The other buttons are untouched by each shortcut.
+  const typedHtml = await h.editorHtml(page);
+  seen.typedHtml = typedHtml;
+  for (const tag of ['b', 'i', 'u']) expect(typedHtml, `the letter after Ctrl+${tag.toUpperCase()} is styled`).toContain(`<${tag}>k</${tag}>`);
+
+  // Same shortcut on a selected word, for scope (no regression).
   await h.selectWord(page, 'Start');
   await page.keyboard.press('Control+b');
-  await page.waitForTimeout(400);
+  await expect.poll(async () => (await h.pressed(page)).bold, { message: 'bold pressed on a selected word', ...IMMEDIATE }).toBe(true);
   seen['bold:selectedWord'] = { buttonPressed: (await h.pressed(page)).bold, browserCommandState: await page.evaluate(() => document.queryCommandState('bold')) };
+  expect(await h.editorHtml(page)).toContain('<b>Start</b>');
+  // ...and Ctrl+B again on the same selection removes it.
+  await page.keyboard.press('Control+b');
+  await expect.poll(async () => (await h.pressed(page)).bold, { message: 'bold released on the selected word', ...IMMEDIATE }).toBe(false);
+  expect(await h.editorHtml(page)).not.toContain('<b>Start</b>');
   seen.editorHtml = await h.editorHtml(page);
-  h.saveEvidence('c2-shortcut-pressed-state.json', seen);
-  await h.shot(page, 'c2-shortcut-pressed-state');
+  h.saveEvidence('c2-retest-shortcut-pressed-state.json', seen);
+  await h.shot(page, 'c2-retest-shortcut-pressed-state');
   await page.locator('#question-cancel').click();
   const discard = page.getByRole('button', { name: 'Discard' });
-  if (await discard.isVisible().catch(() => false)) await discard.click();
-  for (const f of ['bold', 'italic', 'underline']) {
-    const s = seen[`${f}:afterShortcut`] as any;
-    // The browser has the style pending (queryCommandState true); the button should say so too.
-    expect.soft({ f, browser: s.browserCommandState, button: s.buttonPressed }).toEqual({ f, browser: true, button: true });
-  }
+  if (await discard.isVisible({ timeout: 3000 }).catch(() => false)) await discard.click();
+});
+
+test('C2 (z94x8efn8h) side checks: the shortcut fix on an empty box, Ctrl+Shift+B (not a format shortcut) and a toolbar click with nothing selected', async () => {
+  await h.openBuilder(page, ninthPaper);
+  await newShortQuestion(1);
+  const seen: Record<string, unknown> = {};
+  const IMMEDIATE = { timeout: 1000, intervals: [50, 100, 200] };
+  // Empty box: Ctrl+I first thing.
+  await page.keyboard.press('Control+i');
+  await expect.poll(async () => (await h.pressed(page)).italic, { message: 'italic pressed on an empty box', ...IMMEDIATE }).toBe(true);
+  await page.keyboard.type('Lean');
+  expect(await h.editorHtml(page)).toContain('<i>Lean</i>');
+  await page.keyboard.press('Control+i');
+  await expect.poll(async () => (await h.pressed(page)).italic, IMMEDIATE).toBe(false);
+  await page.keyboard.type(' plain');
+  seen.emptyBox = await h.editorHtml(page);
+  // Ctrl+Shift+B is not a format shortcut: no button changes.
+  await page.keyboard.press('Control+Shift+B');
+  await page.waitForTimeout(400);
+  seen.ctrlShiftB = { pressed: await h.pressed(page), html: await h.editorHtml(page) };
+  expect(await h.pressed(page)).toEqual({ bold: false, italic: false, underline: false });
+  // Toolbar U with nothing selected (pre-existing path): pressed, then the letter is underlined.
+  await h.caretAt(page, null);
+  await h.formatButton(page, 'underline').click();
+  await expect.poll(async () => (await h.pressed(page)).underline, IMMEDIATE).toBe(true);
+  await page.keyboard.type('Z');
+  expect(await h.editorHtml(page)).toContain('<u>Z</u>');
+  seen.toolbarU = await h.editorHtml(page);
+  h.saveEvidence('c2-retest-side-checks.json', seen);
+  await h.saveQuestion(page);
+  const stored = await storedText(ninthPaper, 'Lean');
+  expect(stored).toContain('<i>Lean</i>');
+  expect(stored).toContain('<u>Z</u>');
+  await h.expectNoServerErrors(page, 'C2 side checks');
 });

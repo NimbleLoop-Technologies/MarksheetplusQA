@@ -190,7 +190,72 @@ test('AC4.1 AC1.1 copying a finalized paper opens the drawer; the copy is a draf
   await expect(d.locator('#paper-title')).toHaveValue(`${finalTitle} Copy`);
   await h.shot(page, 'ac1-1-copy-of-finalized-details-drawer');
   await h.editDrawer(page).locator('#create-paper-cancel').click();
+  await expect(d.locator('#paper-title')).toBeHidden({ timeout: 15_000 });
   expect((await h.getPaperApi(t, copyId)).status).toBe('Draft');
   expect((await h.getPaperApi(t, finalId)).status).not.toBe('Draft');
+
+  // C1 retest on the copy of a finalized paper: fresh load + reload of its ?view=details.
+  h.saveEvidence('c1-retest-copy-of-finalized.json', await h.expectDetailsDeepLinkOpens(page, copyId, `${finalTitle} Copy`, 'copy-of-finalized'));
   await h.expectNoServerErrors(page, 'copy of finalized');
+});
+
+/** The list's create/copy drawer is closed, the address is the list's own, and the list takes clicks. */
+async function expectListUsableAfterCancel(where: string) {
+  await page.locator('#create-paper-cancel').click();
+  await expect(copyForm().locator('#paper-title')).toBeHidden({ timeout: 15_000 });
+  await expect(page).not.toHaveURL(/\/new/);
+  await page.waitForTimeout(500);
+  await h.expectPageTakesClicks(page, page.locator('[data-action="create-paper"]:visible').first(), where);
+}
+
+test('C1 (z94x8efn8g) retest, list drawer: a fresh load and a reload of /exams/papers/new (create) and of /new?copyFrom=… (copy, incl. a finalized source) open the drawer and the page takes clicks', async () => {
+  const seen: Record<string, unknown> = {};
+  const finalTitle = `QA586 C1 list final ${run}`;
+  const finalId = await h.createPaperApi(t, { title: finalTitle, cls: t.ninth, totalMarks: 4 });
+  const part = await h.addPartApi(t, finalId, 'Part A', 4);
+  await h.addQuestionApi(t, finalId, part, 'QA586 C1 list final question', 4);
+  await h.ok(await t.owner.api.post(`exam-papers/${finalId}/finalize`), 'finalize');
+
+  const cases = [
+    { tag: 'create-no-term', url: '/exams/papers/new', copyOf: null },
+    { tag: 'create-term-2', url: `/exams/papers/new?term=${t.terms[1].id}`, copyOf: null },
+    { tag: 'copy-playgroup', url: `/exams/papers/new?copyFrom=${pgSource}&term=${t.terms[0].id}`, copyOf: { title: pgTitle, cls: /play group/i } },
+    { tag: 'copy-finalized-9th', url: `/exams/papers/new?copyFrom=${finalId}&term=${t.terms[0].id}`, copyOf: { title: finalTitle, cls: /9th/i } },
+  ];
+  for (const c of cases) {
+    for (const route of ['fresh-load', 'reload'] as const) {
+      if (route === 'fresh-load') { await page.goto('/exams'); await page.goto(c.url); }
+      else await page.reload();
+      if (c.copyOf) await expectCopyDrawer(c.copyOf.title, c.copyOf.cls, `c1-retest-list-${c.tag}-${route}`);
+      else {
+        await expect(copyForm().locator('#paper-title'), `${c.tag} ${route}: create drawer shows`).toBeVisible({ timeout: 30_000 });
+        await expect(copyForm().locator('#paper-title')).toHaveValue('');
+        await expect(page.locator('[data-copy-alert]')).toHaveCount(0);
+        if (c.tag === 'create-term-2') await expect(copyForm().locator('#paper-term option:checked')).toHaveText(/Term 2/i, { timeout: 15_000 });
+        await page.waitForTimeout(700);
+        await h.shot(page, `c1-retest-list-${c.tag}-${route}`);
+      }
+      const dialogs = await h.dialogState(page);
+      // A real click inside the drawer lands (an inert page times out here). No typing: the reload that follows stays clean.
+      await copyForm().locator('#paper-code').click({ timeout: 5000 });
+      const focus = await h.activeId(page);
+      seen[`${c.tag}:${route}`] = { url: new URL(page.url()).pathname + new URL(page.url()).search, dialogs, focus };
+      expect(focus, `${c.tag} ${route}: click inside the drawer focuses the field`).toBe('paper-code');
+      expect(dialogs.some((d) => d.open && d.display !== 'none'), `${c.tag} ${route}: a drawer is showing`).toBe(true);
+      expect(dialogs.filter((d) => d.modal && (!d.open || d.display === 'none')), `${c.tag} ${route}: no hidden modal`).toEqual([]);
+      if (route === 'fresh-load') continue; // reload straight from the open drawer
+      await expectListUsableAfterCancel(`${c.tag} after Cancel`);
+      seen[`${c.tag}:afterCancel`] = await h.dialogState(page);
+    }
+  }
+
+  // In-app Create from the list (the drawer is already drawn): opens, Cancel, and the list still takes clicks; then a real create.
+  await page.goto('/exams/papers');
+  await page.locator('[data-action="create-paper"]:visible').first().click();
+  await expect(copyForm().locator('#paper-title')).toBeVisible({ timeout: 30_000 });
+  await expectListUsableAfterCancel('in-app create cancel');
+  const newId = await h.createPaperUi(page, { title: `QA586 C1 list create ${run}`, term: /^Term 1$/i, cls: /9th/i, subject: /maths/i, totalMarks: 10 });
+  expect((await h.getPaperApi(t, newId)).title).toBe(`QA586 C1 list create ${run}`);
+  h.saveEvidence('c1-retest-list-drawer.json', seen);
+  await h.expectNoServerErrors(page, 'C1 list drawer');
 });

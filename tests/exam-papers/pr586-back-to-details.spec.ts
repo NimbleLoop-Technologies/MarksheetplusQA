@@ -217,6 +217,9 @@ test('AC1.1 copied draft: a copy (9th) is still a draft and its Part 1 is editab
   expect([cp.title, cp.totalMarks, cp.status]).toEqual([newTitle, 12, 'Draft']);
   expect([src.title, src.totalMarks]).toEqual([title, 10]);
   expect(h.questionsOf(cp).map((q) => [q.text, q.marks])).toEqual([['QA586 copy-source question', 10]]);
+
+  // C1 retest on the copy: a fresh load and a reload of its ?view=details open the drawer and the page takes clicks.
+  h.saveEvidence('c1-retest-copied-draft.json', await h.expectDetailsDeepLinkOpens(page, copyId, newTitle, 'copied-draft'));
   await h.expectNoServerErrors(page, 'copied draft back-to-details');
 });
 
@@ -251,18 +254,31 @@ test('AC1.1 in-app Paper details; Cancel and dirty-discard leave the paper uncha
   await h.expectNoServerErrors(page, 'deep link / cancel');
 });
 
-test('Design note: a finalized paper is read-only — no Paper details link, ?view=details does not open the drawer, PUT answers 409 (not 500)', async () => {
+test('Design note + C1: a finalized paper is read-only — no Paper details link, a fresh load / reload of ?view=details opens no drawer and the page still takes clicks, PUT answers 409 (not 500)', async () => {
   const title = `QA586 Final ${run}`;
   const paperId = await h.createPaperApi(t, { title, cls: t.ninth, totalMarks: 5 });
   const partId = await h.addPartApi(t, paperId, 'Part A', 5);
   await h.addQuestionApi(t, paperId, partId, 'QA586 finalized question', 5);
   await h.ok(await t.owner.api.post(`exam-papers/${paperId}/finalize`), 'finalize');
 
-  await page.goto(`/exams/papers/${paperId}?view=details`);
-  await expect(card('QA586 finalized question')).toBeVisible({ timeout: 60_000 });
-  await page.waitForTimeout(1500);
-  await expect(page.getByRole('link', { name: /Paper details/i })).toHaveCount(0);
-  await expect(h.editDrawer(page).locator('#paper-title')).toBeHidden();
+  const seen: Record<string, unknown> = {};
+  // The app drops ?view=details from a finalized paper's address, so a refresh reloads the plain builder; the "second-load" round
+  // pastes ?view=details again from a different page (the bookmark case) as well as reloading.
+  for (const route of ['fresh-load', 'reload', 'second-load'] as const) {
+    if (route === 'reload') await page.reload();
+    else { await page.goto(route === 'fresh-load' ? '/exams' : '/exams/papers'); await page.goto(`/exams/papers/${paperId}?view=details`); }
+    await expect(card('QA586 finalized question')).toBeVisible({ timeout: 60_000 });
+    await page.waitForTimeout(2500);
+    seen[route] = { url: new URL(page.url()).pathname + new URL(page.url()).search, dialogs: await h.dialogState(page) };
+    await expect(page, `finalized ${route}: ?view=details is dropped (read-only)`).not.toHaveURL(/view=details/);
+    await expect(page.getByRole('link', { name: /Paper details/i })).toHaveCount(0);
+    await expect(h.editDrawer(page).locator('#paper-title')).toBeHidden();
+    // C1: read-only, yet never an invisible modal over the builder.
+    await h.expectPageTakesClicks(page, page.locator('[data-action="copy-paper"]:visible').first(), `finalized ${route}`);
+    await h.expectPageTakesClicks(page, page.locator('[data-action="preview"]:visible').first(), `finalized ${route}`);
+    await h.shot(page, `c1-retest-finalized-${route}`, true);
+  }
+  h.saveEvidence('c1-retest-finalized.json', seen);
   await h.shot(page, 'ac1-design-finalized-no-details-link', true);
 
   const p = await h.getPaperApi(t, paperId);
@@ -293,31 +309,41 @@ async function detailsDialogState() {
   });
 }
 
-test('C1: a fresh load / refresh of the builder on ?view=details shows the Paper details drawer and leaves the page usable', async () => {
-  const title = `QA586 C1 deep link ${run}`;
-  const paperId = await h.createPaperApi(t, { title, cls: t.ninth, totalMarks: 10 });
-  const partId = await h.addPartApi(t, paperId, 'Part A', 10);
-  await h.addQuestionApi(t, paperId, partId, 'QA586 C1 question', 10);
+test('C1 (z94x8efn8g) retest: a fresh load / refresh of the builder on ?view=details shows the Paper details drawer and leaves the page usable (Play Group and 9th) @critical', async () => {
   const seen: Record<string, unknown> = {};
+  for (const [cls, tag] of [[t.ninth, '9th'], [t.playGroup, 'playgroup']] as const) {
+    const title = `QA586 C1 deep link ${tag} ${run}`;
+    const paperId = await h.createPaperApi(t, { title, cls, totalMarks: 10 });
+    const partId = await h.addPartApi(t, paperId, 'Part A', 10);
+    await h.addQuestionApi(t, paperId, partId, `QA586 C1 question ${tag}`, 10);
 
-  for (const route of ['deep-link', 'reload'] as const) {
-    if (route === 'deep-link') { await page.goto('/exams'); await page.goto(`/exams/papers/${paperId}?view=details`); }
-    else await page.reload();
-    await expect(card('QA586 C1 question')).toBeAttached({ timeout: 60_000 });
-    await page.waitForTimeout(3000);
-    const state = await detailsDialogState();
-    const click = await page.locator('[data-action="edit-part"]').click({ timeout: 4000 }).then(() => 'clicked', (e) => String(e).replace(/\u001b\[\d+m/g, '').split('\n').slice(0, 12).join(' | '));
-    await page.waitForTimeout(1000);
-    const partDrawerOpened = await page.evaluate(() => !!(document.getElementById('exam-paper-part-drawer') as HTMLDialogElement | null)?.open);
-    seen[route] = { ...state, editPartClick: click, partDrawerOpened };
-    await h.shot(page, `c1-details-${route}`);
-    await page.keyboard.press('Escape');
+    // The cycle-1 repro: fresh load and reload, then the probe and a real click on Edit part once the drawer is closed.
+    for (const route of ['deep-link', 'reload'] as const) {
+      if (route === 'deep-link') { await page.goto('/exams'); await page.goto(`/exams/papers/${paperId}?view=details`); }
+      else await page.reload();
+      await expect(card(`QA586 C1 question ${tag}`)).toBeAttached({ timeout: 60_000 });
+      await expect(h.editDrawer(page).locator('#paper-title'), `${tag} ${route}: details drawer shows`).toBeVisible({ timeout: 30_000 });
+      await page.waitForTimeout(700);
+      const state = await detailsDialogState();
+      await h.shot(page, `c1-retest-details-${tag}-${route}`);
+      seen[`${tag}:${route}`] = state;
+      expect(state.dialogOpen, `${tag} ${route}: edit-exam-paper-drawer open after a fresh load`).toBe(true);
+      await expect(h.editDrawer(page).locator('#paper-title')).toHaveValue(title);
+      if (route === 'deep-link') continue; // reload straight from the open drawer (still on ?view=details)
+      await h.editDrawer(page).locator('#create-paper-cancel').click();
+      await expect(h.editDrawer(page).locator('#paper-title')).toBeHidden({ timeout: 15_000 });
+      await expect(page).not.toHaveURL(/view=details/);
+      const closed = await detailsDialogState();
+      await page.locator('[data-action="edit-part"]').first().click({ timeout: 5000 });
+      await expect.poll(() => page.evaluate(() => !!(document.getElementById('exam-paper-part-drawer') as HTMLDialogElement | null)?.open), { timeout: 10_000 }).toBe(true);
+      seen[`${tag}:afterCancel`] = { ...closed, partDrawerOpened: true };
+      expect(closed.editPartInert, `${tag}: no invisible modal over the builder`).toBe(false);
+      await page.keyboard.press('Escape');
+      await expect.poll(() => page.evaluate(() => !!(document.getElementById('exam-paper-part-drawer') as HTMLDialogElement | null)?.open), { timeout: 10_000 }).toBe(false);
+    }
+    // And the whole round again through the shared helper: click inside the drawer, Cancel, in-app reopen.
+    seen[`${tag}:helper`] = await h.expectDetailsDeepLinkOpens(page, paperId, title, `draft-${tag}`);
   }
-  h.saveEvidence('c1-details-deeplink-state.json', seen);
-  for (const route of ['deep-link', 'reload']) {
-    // Correct behaviour: the drawer opens, as the in-app link does. Today: no drawer, and the closed-but-:modal dialog leaves the page inert.
-    expect.soft((seen[route] as any).dialogOpen, route + ': edit-exam-paper-drawer open after a fresh load').toBe(true);
-    // And never a page that shows no drawer yet takes no clicks (<html> intercepts pointer events).
-    expect.soft((seen[route] as any).dialogOpen || !(seen[route] as any).editPartInert, route + ': no invisible modal over the builder').toBe(true);
-  }
+  h.saveEvidence('c1-retest-details-deeplink-state.json', seen);
+  await h.expectNoServerErrors(page, 'C1 retest');
 });

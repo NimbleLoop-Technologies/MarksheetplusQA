@@ -368,43 +368,56 @@ async function keyboardPlace() {
   });
 }
 
-test('C3: after emptying a model answer, the first click on its keyboard button opens the keyboard there (it is swallowed today)', async () => {
+test('C3 (z94x8efn8j) retest: after emptying a model answer, the first click on its keyboard button opens the keyboard there and keys type into the answer, never the question text', async () => {
   await h.openBuilder(page, ninthPaper);
   const seen: Record<string, unknown> = {};
-  for (const variant of ['keyboard-closed', 'keyboard-on-question-text'] as const) {
+  const variants = [
+    ['keyboard-closed', 'ShortAnswer'], ['keyboard-on-question-text', 'ShortAnswer'], ['long-answer-keyboard-on-question-text', 'LongAnswer'],
+  ] as const;
+  const buttonTop = () => toggle('question-answer').evaluate((b) => Math.round(b.getBoundingClientRect().top - document.getElementById('question-answer')!.getBoundingClientRect().top));
+  for (const [variant, type] of variants) {
     await h.openNewQuestion(page);
-    await page.locator('#question-type').selectOption('ShortAnswer');
+    await page.locator('#question-type').selectOption(type);
     await page.locator('#question-marks').fill('5');
     await page.locator('[data-direction="rtl"]').click();
-    if (variant === 'keyboard-on-question-text') {
+    if (variant !== 'keyboard-closed') {
       await toggle('question-text').click();
       await key('ج').click();
     }
-    // A teacher writes a model answer, moves on, comes back, clears it, and clicks the answer's keyboard button.
+    // A teacher writes a model answer, moves on, comes back, clears it, and clicks the answer's keyboard button (one click).
     await page.locator('#question-answer').click();
     await page.keyboard.type('model');
     await page.locator('#question-marks').click();
     await page.locator('#question-answer').click();
     await page.keyboard.press('Control+a');
     await page.keyboard.press('Backspace');
+    // The button relative to the box before the blur raises the error (the fix holds it to the box's top).
+    const offsetBefore = await buttonTop();
     await toggle('question-answer').click();
     await page.waitForTimeout(800);
     const afterFirstClick = await keyboardPlace();
-    await h.shot(page, `c3-answer-keyboard-first-click-${variant}`);
-    // What a fast typist then gets: the key goes wherever the keyboard still points.
+    const offsetAfter = await buttonTop();
+    const errorShown = await page.locator('#question-answer-error').isVisible().catch(() => false);
+    await h.shot(page, `c3-retest-answer-keyboard-first-click-${variant}`);
     let keyLandedIn = 'no keyboard';
     if (await keyboard().count()) {
       await key('ب').click();
+      await key('ن').click();
       keyLandedIn = (await fieldText('question-answer')).includes('ب') ? 'answer' : (await fieldText('question-text')).includes('ب') ? 'question text' : 'nowhere';
     }
-    seen[variant] = { afterFirstClick, keyLandedIn };
+    const answer = await fieldText('question-answer');
+    const questionText = await fieldText('question-text');
+    seen[variant] = { type, afterFirstClick, errorShownAfterBlur: errorShown, buttonOffsetFromBoxTop: { before: offsetBefore, after: offsetAfter }, keyLandedIn, answer, questionText };
+    await h.shot(page, `c3-retest-answer-keyboard-typed-${variant}`);
     await cancelEditor();
   }
-  h.saveEvidence('c3-answer-keyboard-first-click.json', seen);
-  for (const variant of ['keyboard-closed', 'keyboard-on-question-text']) {
+  h.saveEvidence('c3-retest-answer-keyboard-first-click.json', seen);
+  for (const [variant] of variants) {
     const s = seen[variant] as any;
-    expect.soft({ variant, under: s.afterFirstClick.keyboardUnderAnswer, pressed: s.afterFirstClick.answerToggle, keyLandedIn: s.keyLandedIn })
-      .toEqual({ variant, under: true, pressed: 'true', keyLandedIn: 'answer' });
+    expect({ variant, under: s.afterFirstClick.keyboardUnderAnswer, pressed: s.afterFirstClick.answerToggle, textToggle: s.afterFirstClick.textToggle, keyLandedIn: s.keyLandedIn, answer: s.answer })
+      .toEqual({ variant, under: true, pressed: 'true', textToggle: 'false', keyLandedIn: 'answer', answer: 'بن' });
+    expect(s.questionText.trim(), `${variant}: question text untouched`).toBe(variant === 'keyboard-closed' ? '' : 'ج');
+    expect(s.buttonOffsetFromBoxTop.after, `${variant}: the button did not move when the error appeared`).toBe(s.buttonOffsetFromBoxTop.before);
   }
 });
 

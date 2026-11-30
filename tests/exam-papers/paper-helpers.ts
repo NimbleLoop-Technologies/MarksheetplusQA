@@ -222,6 +222,57 @@ export async function backToDetails(page: Page): Promise<Locator> {
   return drawer;
 }
 
+// ── C1 (CU-z94x8efn8g): a drawer opened on the render that first drew it ──────────────────────────────────────────────
+/** Every dialog that is :modal, with whether it is actually showing. A closed / display:none :modal dialog makes the page inert. */
+export async function dialogState(page: Page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('dialog')).map((d) => ({
+    id: d.id, open: d.open, modal: d.matches(':modal'), display: getComputedStyle(d).display,
+  })).filter((d) => d.open || d.modal));
+}
+
+/** No :modal dialog that is hidden; and `target` passes Playwright's hit-target check (an inert page fails: <html> intercepts). */
+export async function expectPageTakesClicks(page: Page, target: Locator, where: string) {
+  const ghosts = (await dialogState(page)).filter((d) => d.modal && (!d.open || d.display === 'none'));
+  expect(ghosts, `${where}: no hidden dialog left modal over the page`).toEqual([]);
+  await target.click({ trial: true, timeout: 5000 });
+}
+
+/**
+ * C1: a fresh load of /exams/papers/{id}?view=details, then a reload of it, each open the details drawer prefilled with `title`
+ * and the drawer takes a real click; Cancel closes it, drops ?view=details, and the builder takes clicks again (the Paper details
+ * link reopens the drawer in-app). Returns the probe for evidence.
+ */
+export async function expectDetailsDeepLinkOpens(page: Page, paperId: string, title: string, tag: string): Promise<Record<string, unknown>> {
+  const seen: Record<string, unknown> = {};
+  const drawer = editDrawer(page);
+  for (const route of ['fresh-load', 'reload'] as const) {
+    if (route === 'fresh-load') { await page.goto('/exams'); await page.goto(`/exams/papers/${paperId}?view=details`); }
+    else { await expect(page).toHaveURL(/[?&]view=details/); await page.reload(); }
+    await expect(drawer.locator('#paper-title'), `${tag} ${route}: details drawer shows`).toBeVisible({ timeout: 30_000 });
+    await expect(drawer.locator('#paper-title')).toHaveValue(title, { timeout: 15_000 });
+    await page.waitForTimeout(700);
+    const dialogs = await dialogState(page);
+    // A real click inside the drawer lands (an inert page would time out here).
+    await drawer.locator('#paper-title').click({ timeout: 5000 });
+    const focus = await activeId(page);
+    seen[route] = { url: new URL(page.url()).pathname + new URL(page.url()).search, dialogs, focusAfterClick: focus };
+    await shot(page, `c1-retest-${tag}-${route}`);
+    expect(dialogs.find((d) => d.id === 'edit-exam-paper-drawer'), `${tag} ${route}: edit drawer open`).toMatchObject({ open: true });
+    expect(focus, `${tag} ${route}: click inside the drawer focuses the title`).toBe('paper-title');
+  }
+  await drawer.locator('#create-paper-cancel').click();
+  await expect(drawer.locator('#paper-title')).toBeHidden({ timeout: 15_000 });
+  await expect(page).not.toHaveURL(/view=details/);
+  await expectPageTakesClicks(page, page.locator('[data-action="copy-paper"]:visible').first(), `${tag} after Cancel`);
+  // In-app reopen after the deep link (the drawer is long settled now).
+  await detailsStep(page).click();
+  await expect(drawer.locator('#paper-title')).toBeVisible({ timeout: 30_000 });
+  await drawer.locator('#create-paper-cancel').click();
+  await expect(drawer.locator('#paper-title')).toBeHidden({ timeout: 15_000 });
+  seen.afterCancel = await dialogState(page);
+  return seen;
+}
+
 /** Picks a day in the paper's DateInput through its calendar (iso = YYYY-MM-DD), navigating months as needed. */
 export async function pickExamDate(scope: Locator, page: Page, iso: string) {
   const field = scope.locator('#paper-exam-date-field');
