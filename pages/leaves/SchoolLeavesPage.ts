@@ -17,6 +17,10 @@ export class SchoolLeavesPage {
   readonly confirmReject: Locator;
   readonly approveDialog: Locator;
   readonly toasts: Locator;
+  /** Cycle 2 (92983036): server-side student-name search (GET /leaves/paged?search=), "No matches" state, Clear search. */
+  readonly search: Locator;
+  readonly noMatches: Locator;
+  readonly clearSearch: Locator;
 
   constructor(private readonly page: Page) {
     this.root = page.locator('[data-leaves]');
@@ -29,6 +33,14 @@ export class SchoolLeavesPage {
     this.confirmReject = this.rejectDialog.locator('[data-action=confirm-reject]');
     this.approveDialog = page.getByRole('alertdialog').or(page.getByRole('dialog')).filter({ hasText: /^Approve leave for / });
     this.toasts = page.getByRole('region', { name: 'Notifications' });
+    this.search = page.getByPlaceholder('Search by student name');
+    this.noMatches = page.locator('[data-leaves-no-matches]');
+    this.clearSearch = page.locator('[data-action=clear-search]');
+  }
+
+  /** The table's empty state by its title ("No leave applications waiting" / "No leave applications yet"). */
+  emptyTitle(title: string): Locator {
+    return this.table.getByText(title, { exact: true });
   }
 
   async goto(view: 'pending' | 'all' = 'pending') {

@@ -168,11 +168,22 @@ test('C1: parent form school card shows the registrar class label — "Play Grou
   await fl.pickChild(ni.name);
   const niCard = (await fl.schoolCards())[0];
   await shot(page, 'C1-parent-form-9th-label');
-  L.saveEvidence('C1-labels.json', { pgCard, niCard, api: { pg: pg.classLabel, ni: ni.classLabel } });
+  L.saveEvidence('C1-labels.json', {
+    pgCard, niCard,
+    api: { pg: pg.classLabel, ni: ni.classLabel },
+    invitePreview: { pg: pg.invitePreview?.classSectionLabel, ni: ni.invitePreview?.classSectionLabel },
+  });
   // The registrar's label (Core ToClassSectionLabel): grade K is not appended; an ordinal stays "9th".
+  // Cycle 2 (fix 92983036, CU-z94x8efp7q): exact strings, on the card and on GET /family/children schools[].classLabel.
   expect(pgCard, 'Play Group card').toContain('Play Group (A)');
-  expect(pgCard).not.toMatch(/Play Group-K/);
+  expect(pgCard).not.toMatch(/Play Group-K/i);
+  expect(niCard, '9th card').toMatch(/9th(-9)? \(A\)/);
   expect(niCard, '9th card').not.toMatch(/9Th/);
+  expect(pg.classLabel, 'GET /family/children classLabel (Play Group)').toBe('Play Group (A)');
+  expect(ni.classLabel, 'GET /family/children classLabel (9th)').toMatch(/^9th(-9)? \(A\)$/);
+  // The redeem preview (what /join shows) goes through the same helper.
+  expect(pg.invitePreview?.classSectionLabel, 'redeem preview classSectionLabel (Play Group)').toBe('Play Group (A)');
+  expect(ni.invitePreview?.classSectionLabel, 'redeem preview classSectionLabel (9th)').toMatch(/^9th(-9)? \(A\)$/);
 });
 
 test('Two schools: a child at two schools shows both cards, nothing preselected; the request lands on the chosen school only', async ({ browser }) => {

@@ -67,6 +67,8 @@ export interface LeaveSchool {
   parent: FreshParent;
   playGroup: SeededClass;
   ninth: SeededClass;
+  /** Term 1 of the 2026-2027 session (for a datesheet). Absent on a cache written before cycle 2. */
+  term1Id?: string;
 }
 
 interface CachedSchool {
@@ -75,14 +77,15 @@ interface CachedSchool {
   parent: { email: string; phone: string; password: string };
   playGroup: SeededClass;
   ninth: SeededClass;
+  term1Id?: string;
 }
 
 export const letters = (n: number) => Array.from({ length: n }, () => 'abcdefghijklmnopqrstuvwxyz'[randomInt(26)]).join('');
 export const titleCase = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-async function createSession(owner: CampusOwner) {
+async function createSession(owner: CampusOwner): Promise<string | undefined> {
   // The current academic session (Sep–Jun) so today's register is open and the attendance summary has a window.
-  await ok(await owner.api.post('sessions/create', {
+  const session = await ok(await owner.api.post('sessions/create', {
     data: {
       sessionName: '2026-2027', startDate: '2026-09-01', endDate: '2027-06-30',
       terms: [
@@ -91,6 +94,7 @@ async function createSession(owner: CampusOwner) {
       ],
     },
   }), 'sessions/create');
+  return session?.terms?.[0]?.id ?? session?.Terms?.[0]?.Id;
 }
 
 export async function createClass(owner: CampusOwner, className: string, grade: string): Promise<SeededClass> {
@@ -119,10 +123,10 @@ export async function seedLeaveSchool(tag: string): Promise<LeaveSchool> {
     const owner = await ownerFromCache(c.owner);
     await owner.refreshToken();
     const parent = await loginFamilyApi(c.parent.email, c.parent.password);
-    return { owner, parent: { ...parent, phone: c.parent.phone, email: c.parent.email }, playGroup: c.playGroup, ninth: c.ninth };
+    return { owner, parent: { ...parent, phone: c.parent.phone, email: c.parent.email }, playGroup: c.playGroup, ninth: c.ninth, term1Id: c.term1Id };
   }
   const owner = await newCampusOwner(`pr559-${tag}`);
-  await createSession(owner);
+  const term1Id = await createSession(owner);
   const playGroup = await createClass(owner, 'Play Group', 'K');
   const ninth = await createClass(owner, '9th', '9');
   const parent = await createFamilyParent();
@@ -130,10 +134,10 @@ export async function seedLeaveSchool(tag: string): Promise<LeaveSchool> {
     runId,
     owner: cacheOwner(owner),
     parent: { email: parent.email, phone: parent.phone, password: parent.password },
-    playGroup, ninth,
+    playGroup, ninth, term1Id,
   };
   writeFileSync(file, JSON.stringify(cached), { mode: 0o600 });
-  return { owner, parent, playGroup, ninth };
+  return { owner, parent, playGroup, ninth, term1Id };
 }
 
 /** A second school (another owner) for the "child at two schools" case. ~2 OTP-limited calls. */
@@ -171,8 +175,11 @@ export async function familyChildren(parent: FreshParent): Promise<any[]> {
   return JSON.parse(res.body);
 }
 
-/** invite -> redeem -> accept (childId null = new child, or an existing learner id = same child at another school). */
-export async function linkStudent(owner: CampusOwner, parent: FreshParent, studentId: string, existingLearnerId: string | null = null): Promise<void> {
+/**
+ * invite -> redeem -> accept (childId null = new child, or an existing learner id = same child at another school).
+ * Returns the redeem preview (school, first name, classSectionLabel …) that the /join page shows.
+ */
+export async function linkStudent(owner: CampusOwner, parent: FreshParent, studentId: string, existingLearnerId: string | null = null): Promise<any> {
   // Copy-only code: a trial campus is not entitled to WhatsApp sends (409 otherwise).
   const sent = await ok(await owner.api.post(`students/${studentId}/parent-family/invite`, { data: { sendWhatsApp: false } }), `invite ${studentId}`);
   expect(sent.code, `invite code for ${studentId}`).toBeTruthy();
@@ -197,6 +204,7 @@ export async function linkStudent(owner: CampusOwner, parent: FreshParent, stude
     const status = await ok(await owner.api.get(`students/${studentId}/parent-family`), `link status ${studentId}`);
     expect(status.status, JSON.stringify(status)).toBe('Linked');
   }).toPass({ timeout: 60_000, intervals: [2_000] });
+  return JSON.parse(redeem.body);
 }
 
 /** Waits until the family plane lists the child at this school (projection) and returns its ids and ClassLabel. */
@@ -216,12 +224,12 @@ export async function waitForChildAtSchool(parent: FreshParent, name: string, sc
 }
 
 /** A fresh student in `cls` linked to the parent. Unique name so each test has no earlier leave. */
-export async function linkedChild(world: Pick<LeaveSchool, 'owner' | 'parent'>, cls: SeededClass, firstName: string): Promise<LinkedChild> {
+export async function linkedChild(world: Pick<LeaveSchool, 'owner' | 'parent'>, cls: SeededClass, firstName: string): Promise<LinkedChild & { invitePreview: any }> {
   const name = `${titleCase(firstName)} ${titleCase(letters(6))}`;
   const studentId = await quickAdd(world.owner, cls, name, world.parent.phone);
-  await linkStudent(world.owner, world.parent, studentId);
+  const invitePreview = await linkStudent(world.owner, world.parent, studentId);
   const child = await waitForChildAtSchool(world.parent, name, world.owner.schoolName);
-  return { ...child, studentId };
+  return { ...child, studentId, invitePreview };
 }
 
 // ── Family leave API ─────────────────────────────────────────────────────────────────────────

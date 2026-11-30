@@ -156,6 +156,10 @@ test('C2: the "All applications" / "Pending only" toggle reloads the list for th
   await shot(sp, 'C2-toggle-to-all');
   const toAll = [...pagedCalls];
   const allShowsDecided = await sl.row(decided.child.name).count();
+  // Cycle 2: assert the All view while it is on screen (cycle 1 never got this far: toAll was empty).
+  expect(toAll.some((u) => !/status=/.test(u)), 'switching to All fetches every application').toBe(true);
+  await expect(sl.row(decided.child.name).locator('[data-leave-status]'), 'All lists the approved application').toHaveText('Approved');
+  await expect(sl.row(open.child.name).locator('[data-leave-status]'), 'All lists the pending application too').toHaveText('Pending');
 
   pagedCalls.length = 0;
   await sl.showPending.click();
@@ -165,10 +169,157 @@ test('C2: the "All applications" / "Pending only" toggle reloads the list for th
   const toPending = [...pagedCalls];
   L.saveEvidence('C2-toggle.json', { toAll, allShowsDecided, toPending, pendingShowsDecided: await sl.row(decided.child.name).count() });
 
-  expect(toAll.some((u) => !/status=/.test(u)), 'switching to All fetches every application').toBe(true);
-  await expect(sl.row(decided.child.name).locator('[data-leave-status]'), 'All lists the approved application').toHaveText('Approved');
-  // (Only reached once the first half is fixed.)
+  expect(allShowsDecided, 'All listed the approved application (counted while All was shown)').toBe(1);
   await expect(sl.row(decided.child.name), 'Pending only does not list a decided application').toHaveCount(0);
+  // Cycle 2 (fix 92983036): switching back to Pending refetches with status=Pending.
+  expect(toPending.some((u) => /status=Pending/i.test(u)), 'switching to Pending only fetches the pending view').toBe(true);
+  await expect(sl.row(open.child.name).locator('[data-leave-status]'), 'Pending only still lists the open application').toHaveText('Pending');
+});
+
+test('C2: after approving the last pending application in the page, "All applications" lists it (not "No leave applications yet") without a reload; "Pending only" drops it; direct ?view=all still works', async ({ browser }) => {
+  const last = await pendingApplication(w.playGroup, 'Pglastpend');
+  // Make it the school's only pending application (anything else pending here is this spec's own throwaway data).
+  for (const r of (await L.schoolLeaves(w.owner.api, 'Pending')).items.filter((x) => x.id !== last.row.id)) {
+    expect((await w.owner.api.post(`leaves/${r.id}/approve`, { data: { expectedVersion: r.version } })).status(), `approve leftover ${r.id}`).toBe(200);
+  }
+  expect((await L.schoolLeaves(w.owner.api, 'Pending')).totalCount, 'exactly one pending before the in-page approve').toBe(1);
+
+  const sp = await schoolPage(browser);
+  const sl = new SchoolLeavesPage(sp);
+  const pagedCalls: string[] = [];
+  let fullLoads = 0;
+  sp.on('request', (r) => { if (/\/leaves\/paged/.test(r.url())) pagedCalls.push(r.url()); });
+  await sl.goto();
+  sp.on('load', () => { fullLoads++; });
+  await expect(sl.row(last.child.name).locator('[data-leave-status]')).toHaveText('Pending');
+  await sl.approve(last.child.name);
+  await expect(sl.toasts.getByText(/Leave approved/).first()).toBeVisible();
+  await expect(sl.row(last.child.name)).toHaveCount(0);
+  await expect(sl.emptyTitle('No leave applications waiting'), 'Pending view is empty after the last approve').toBeVisible();
+  await shot(sp, 'C2-last-pending-approved-pending-empty');
+
+  pagedCalls.length = 0;
+  await sl.showAll.click();
+  await expect(sl.root).toHaveAttribute('data-view', 'all');
+  await expect(sl.heading).toHaveText('All leave applications');
+  const r = sl.row(last.child.name);
+  await expect(r.locator('[data-leave-status]'), 'All lists the just-approved application').toHaveText('Approved');
+  await expect(sl.emptyTitle('No leave applications yet'), 'All is not the first-run empty state').toHaveCount(0);
+  await shot(sp, 'C2-last-pending-approved-toggle-all');
+  const toAll = [...pagedCalls];
+  expect(toAll.some((u) => !/status=/.test(u)), 'All refetched /leaves/paged without a status').toBe(true);
+
+  pagedCalls.length = 0;
+  await sl.showPending.click();
+  await expect(sl.root).toHaveAttribute('data-view', 'pending');
+  await expect(sl.row(last.child.name), 'Pending only drops the approved row').toHaveCount(0);
+  await expect(sl.emptyTitle('No leave applications waiting')).toBeVisible();
+  await shot(sp, 'C2-last-pending-approved-toggle-back-pending');
+  const toPending = [...pagedCalls];
+  expect(toPending.some((u) => /status=Pending/i.test(u)), 'Pending only refetched with status=Pending').toBe(true);
+  expect(fullLoads, 'the toggles are in-page (no full page reload)').toBe(0);
+
+  await sl.goto('all');
+  await expect(sl.row(last.child.name).locator('[data-leave-status]'), 'direct ?view=all').toHaveText('Approved');
+  await shot(sp, 'C2-direct-view-all');
+  L.saveEvidence('C2-last-pending.json', { toAll, toPending, fullLoadsDuringToggles: fullLoads });
+});
+
+test('Search (new in 92983036): student-name search on Leaves — part of the name, case-insensitive, per view; "No matches" + Clear search; resets on toggle', async ({ browser }) => {
+  const a = await pendingApplication(w.playGroup, 'Srchpg');
+  const b = await pendingApplication(w.ninth, 'Srchnin');
+  // A decided one, to check the search respects the view.
+  const d = await pendingApplication(w.ninth, 'Srchdone');
+  expect((await w.owner.api.post(`leaves/${d.row.id}/approve`, { data: { expectedVersion: d.row.version } })).status()).toBe(200);
+  const surnameA = a.child.name.split(' ')[1];
+  const sp = await schoolPage(browser);
+  const sl = new SchoolLeavesPage(sp);
+  const searches: string[] = [];
+  sp.on('request', (r) => { if (/\/leaves\/paged/.test(r.url())) searches.push(r.url()); });
+  await sl.goto();
+  await expect(sl.search, 'search box').toBeVisible();
+  await expect(sl.row(a.child.name)).toBeVisible();
+  await expect(sl.row(b.child.name)).toBeVisible();
+
+  // Part of the surname, upper-cased: matches A only.
+  const part = surnameA.slice(1, 5).toUpperCase();
+  await sl.search.fill(part);
+  await expect(sl.row(b.child.name)).toHaveCount(0);
+  await expect(sl.row(a.child.name)).toBeVisible();
+  expect(searches.some((u) => new URL(u).searchParams.get('search')?.toLowerCase() === part.toLowerCase() && /status=Pending/i.test(u)), 'sent to the server with the Pending status').toBe(true);
+  await shot(sp, 'search-pending-partial-match');
+
+  // A decided student's name in the Pending view: no matches, with Clear search.
+  const nope = d.child.name.split(' ')[1].toLowerCase();
+  await sl.search.fill(nope);
+  await expect(sl.noMatches).toBeVisible();
+  await expect(sl.noMatches).toContainText(`No matches for "${nope}"`);
+  await expect(sl.noMatches).toContainText('Try a different spelling or part of the name.');
+  await shot(sp, 'search-pending-no-matches');
+  await sl.clearSearch.click();
+  await expect(sl.search).toHaveValue('');
+  await expect(sl.row(a.child.name)).toBeVisible();
+  await expect(sl.row(b.child.name)).toBeVisible();
+  await expect(sl.noMatches).toHaveCount(0);
+
+  // A search typed in Pending does not carry into All; All searches its own (decided) rows.
+  await sl.search.fill(part);
+  await expect(sl.row(b.child.name)).toHaveCount(0);
+  await sl.showAll.click();
+  await expect(sl.root).toHaveAttribute('data-view', 'all');
+  await expect(sl.search, 'search resets on the view toggle').toHaveValue('');
+  await expect(sl.row(b.child.name), 'All unfiltered after the toggle').toBeVisible();
+  await sl.search.fill(nope);
+  await expect(sl.row(d.child.name).locator('[data-leave-status]'), 'All finds the approved student').toHaveText('Approved');
+  await expect(sl.row(a.child.name)).toHaveCount(0);
+  await shot(sp, 'search-all-finds-approved');
+  L.saveEvidence('search-ui-requests.json', searches.map((u) => new URL(u).search));
+});
+
+test('Search API (new in 92983036): GET /leaves/paged?search= — 100 chars ok, 101 → 400 on "search"; trimmed, case-insensitive; % and _ are literal; combines with status — never 5xx', async () => {
+  const a = await pendingApplication(w.playGroup, 'Srchapi');
+  const api = w.owner.api;
+  const out: Record<string, unknown> = {};
+  const get = async (name: string, params: Record<string, string>) => {
+    const res = await api.get('leaves/paged', { params: { page: '1', pageSize: '100', ...params } });
+    const text = await res.text();
+    let body: any = null;
+    try { body = JSON.parse(text); } catch { /* not json */ }
+    out[name] = { params, status: res.status(), totalCount: body?.totalCount, hasAny: body?.hasAny, names: (body?.items ?? []).map((i: any) => i.studentName), errors: body?.errors };
+    expect(res.status(), `${name}: ${text.slice(0, 300)}`).toBeLessThan(500);
+    return { status: res.status(), body };
+  };
+  const all = await get('no search', {});
+  const total = all.body.totalCount as number;
+  expect(total, 'this school has applications').toBeGreaterThan(1);
+
+  const surname = a.child.name.split(' ')[1];
+  const padded = await get('padded upper-case surname', { search: `  ${surname.toUpperCase()}  ` });
+  expect(padded.status).toBe(200);
+  expect(padded.body.items.map((i: any) => i.studentName)).toEqual([a.child.name]);
+
+  const pend = await get('surname + Pending', { search: surname, status: 'Pending' });
+  expect(pend.body.items.map((i: any) => i.studentName)).toEqual([a.child.name]);
+  const appr = await get('surname + Approved', { search: surname, status: 'Approved' });
+  expect(appr.body.totalCount, 'a pending student is not in Approved').toBe(0);
+  expect(appr.body.hasAny, 'hasAny stays true when a search/status finds nothing').toBe(true);
+
+  for (const wildcard of ['%', '_', '%%', 'a%']) {
+    const r = await get(`literal ${wildcard}`, { search: wildcard });
+    expect(r.status).toBe(200);
+    expect(r.body.totalCount, `"${wildcard}" is literal, not a wildcard`).toBe(0);
+  }
+  const blank = await get('blank search', { search: '   ' });
+  expect(blank.body.totalCount, 'a blank search lists everything').toBe(total);
+
+  expect((await get('100 chars', { search: 'x'.repeat(100) })).status).toBe(200);
+  const long = await get('101 chars', { search: 'x'.repeat(101) });
+  expect(long.status).toBe(400);
+  const errors = long.body?.errors ?? {};
+  const key = Object.keys(errors).find((k) => /^search$/i.test(k));
+  expect(key, `error keyed by "search": ${JSON.stringify(errors)}`).toBeTruthy();
+  expect(String(errors[key!])).toContain('Search must be 100 characters or fewer.');
+  L.saveEvidence('search-api-probes.json', out);
 });
 
 test('AC2 decision API edges: stale version 409, decided twice 409, unknown id 404, blank / 201-character reason 400 — never 5xx', async () => {
