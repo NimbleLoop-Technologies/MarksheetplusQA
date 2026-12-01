@@ -217,6 +217,17 @@ export default defineConfig({
       use: { ...devices['Desktop Firefox'], timezoneId: 'Asia/Karachi', permissions: [], serviceWorkers: 'block' },
     },
     {
+      // PR 586 (CU-z94x8e8que, CU-z94x8e8qw3, CU-z94x8e91pb) exam paper builder hotfixes:
+      // back to Part 1, B/I/U toolbar, Urdu virtual keyboard, copy-paper drawer. Self-seeding
+      // throwaway campus with Play Group and 9th classes. Local stack only, serial.
+      name: 'exam-papers',
+      testDir: './tests/exam-papers',
+      fullyParallel: false,
+      retries: 0,
+      timeout: 8 * 60_000,
+      use: { ...devices['Desktop Chrome'], timezoneId: 'Asia/Karachi', acceptDownloads: true },
+    },
+    {
       // PR 576 (CU-z94x8eee57) school-app logout must revoke this client's tokens and show the login form.
       // Self-seeding throwaway campus owners; live tokens, no mocks. Local stack only, serial.
       name: 'auth',
